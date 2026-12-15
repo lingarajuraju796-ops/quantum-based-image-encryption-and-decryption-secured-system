@@ -1,4 +1,3 @@
-# quantum-based-image-encryption-and-decryption-secured-system
 """Quantum-Inspired Image Encryption: a Streamlit project demonstration."""
 
 from __future__ import annotations
