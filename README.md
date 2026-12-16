@@ -1,26 +1,39 @@
 # Quantum-Inspired Image Encryption
 
-A Streamlit mini project for encrypting and restoring images with a passphrase.
+A Streamlit project that demonstrates passphrase-protected image exchange with a five-qubit discrete-time quantum-walk statevector simulation and AES-256-GCM authenticated encryption.
 
-## How it works
+## Run locally
 
-`app_statevector.py` simulates a five-qubit discrete-time quantum walk as a NumPy statevector. The walk demonstrates qubit gates and produces a reversible byte mapping. AES-256-GCM encrypts the image package and detects changes or an incorrect passphrase.
-
-This is a local classical simulation. It does not use Qiskit or a physical quantum computer. AES-GCM is the security layer; the walk is educational preprocessing.
-
-## Run in VS Code
-
-Open a terminal in this folder and run:
+Open this repository in VS Code, open **Terminal → New Terminal**, and run:
 
 ```powershell
 python -m pip install -r requirements.txt
 python -m streamlit run app_statevector.py
 ```
 
+Open the local URL printed by Streamlit, usually `http://localhost:8501`.
+
 ## Deploy on Streamlit Community Cloud
 
-Create a Community Cloud app from this GitHub repository. Choose the `main` branch and `app_statevector.py` as the app file. Community Cloud installs the packages listed in `requirements.txt`.
+Create a Community Cloud app from this GitHub repository and choose:
 
-## File compatibility and privacy
+- Branch: `main`
+- Main file path: `app_statevector.py`
 
-This app writes QIMG version 3 files. Decrypt a file with this same app version. When hosted, uploaded images and passphrases are processed by the server, so use sample images for public demonstrations.
+The root `requirements.txt` installs the dependencies, and `.streamlit/config.toml` sets the upload limit. Deploying this app means the server processes the uploaded image and passphrase. Use sample images for a public demo. For private material, run it locally on both computers.
+
+## Algorithm
+
+A NumPy statevector has 32 complex amplitudes for one coin qubit and four position qubits. The app simulates Hadamard and parameterized RY/RZ gates, plus coin-controlled shifts on a 16-position ring. It combines probability distributions from the final two steps so every ring position contributes to the reversible nibble mapping.
+
+The mapping and a keyed XOR step are educational preprocessing. Scrypt derives separate keys from a random salt and passphrase; AES-256-GCM encrypts and authenticates the image file bytes. AES-GCM is the security layer. This project does not run on quantum hardware and the walk does not independently provide cryptographic security.
+
+## File exchange
+
+1. Choose an image in **Encrypt and send**, set a passphrase of at least 12 characters, and download the `.qimg` file.
+2. Send the `.qimg` file as a document.
+3. Send the passphrase through a separate channel.
+4. The recipient opens this app, uploads the `.qimg` file in **Receive and decrypt**, and enters the passphrase.
+
+The app writes QIMG version 4 files. The hosted demo is not end-to-end encrypted because the server handles the image and passphrase. This is a project prototype, not a professionally audited secure messaging service.
+
