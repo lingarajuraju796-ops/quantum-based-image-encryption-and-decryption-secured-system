@@ -6,9 +6,8 @@ import base64
 import hashlib
 import html
 import io
-import re
 import secrets
-from pathlib import Path
+import warnings
 
 import numpy as np
 import streamlit as st
@@ -20,12 +19,13 @@ from PIL import Image, UnidentifiedImageError
 
 APP_TITLE = "Quantum-Inspired Image Encryption"
 MAGIC = b"QIMG"
-VERSION = b"\x03"
+VERSION = b"\x04"
 SALT_SIZE = 16
 NONCE_SIZE = 12
 HEADER_SIZE = len(MAGIC) + len(VERSION) + SALT_SIZE + NONCE_SIZE
 TAG_SIZE = 16
 MAX_UPLOAD_MB = 20
+MAX_IMAGE_PIXELS = 40_000_000
 ALLOWED_IMAGE_TYPES = ["png", "jpg", "jpeg", "webp", "bmp", "gif"]
 
 st.set_page_config(
@@ -103,7 +103,7 @@ st.markdown(
 
 def clear_encryption_state() -> None:
     """Discard a previous encrypted result when a different source image is selected."""
-    for key in ("encrypted_package", "encrypted_download_name", "encrypted_source_name"):
+    for key in ("encrypted_package", "encrypted_download_name"):
         st.session_state.pop(key, None)
 
 
@@ -115,7 +115,7 @@ def clear_decryption_state() -> None:
 
 def derive_keys(passphrase: str, salt: bytes) -> tuple[bytes, bytes]:
     """Derive independent AES and educational XOR-preprocessing keys with scrypt."""
-    key_material = Scrypt(salt=salt, length=64, n=2**14, r=8, p=1).derive(
+    key_material = Scrypt(salt=salt, length=64, n=2**14, r=8, p=5).derive(
         passphrase.encode("utf-8")
     )
     return key_material[:32], key_material[32:]
@@ -168,7 +168,8 @@ def _simulate_walk_probabilities(walk_key: bytes, branch: bytes) -> np.ndarray:
     phase_zero = np.exp(-0.5j * coin_phase)
     phase_one = np.exp(0.5j * coin_phase)
 
-    for _ in range(24):
+    total_probabilities = np.zeros(32, dtype=np.float64)
+    for step in range(24):
         # Apply RY then RZ to the coin qubit, as in the circuit version.
         for basis in range(0, 32, 2):
             zero, one = amplitudes[basis], amplitudes[basis + 1]
@@ -186,12 +187,16 @@ def _simulate_walk_probabilities(walk_key: bytes, branch: bytes) -> np.ndarray:
                     (position << 1) | coin
                 ]
         amplitudes = shifted
+        # Adjacent final steps cover both ring parities. A single even-length
+        # walk only reaches 8 of the 16 positions from a given start state.
+        if step >= 22:
+            total_probabilities += np.abs(amplitudes) ** 2
 
     probabilities = np.zeros(16, dtype=np.float64)
     for position in range(16):
         probabilities[position] = (
-            abs(amplitudes[position << 1]) ** 2
-            + abs(amplitudes[(position << 1) | 1]) ** 2
+            total_probabilities[position << 1]
+            + total_probabilities[(position << 1) | 1]
         )
     return probabilities / probabilities.sum()
 
@@ -205,7 +210,11 @@ def _walk_nibble_permutation(walk_key: bytes, branch: bytes) -> np.ndarray:
         for value in range(16)
     ]
     ordering = sorted(
-        range(16), key=lambda value: (float(probabilities[value]), tie_breakers[value])
+        range(16),
+        key=lambda value: (
+            int(round(float(probabilities[value]) * 10**12)),
+            tie_breakers[value],
+        ),
     )
     permutation = np.empty(16, dtype=np.uint8)
     for rank, input_value in enumerate(ordering):
@@ -271,12 +280,22 @@ def decrypt_image(package: bytes, passphrase: str) -> bytes:
 def inspect_image(image_bytes: bytes) -> tuple[str, int, int]:
     """Validate image data and return its format and dimensions."""
     try:
-        with Image.open(io.BytesIO(image_bytes)) as image:
-            image_format = (image.format or "PNG").upper()
-            width, height = image.size
-            image.verify()
-    except (UnidentifiedImageError, OSError, ValueError) as exc:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(image_bytes)) as image:
+                image_format = (image.format or "PNG").upper()
+                width, height = image.size
+                image.verify()
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
+        raise ValueError(
+            f"The image is too large to inspect safely (maximum {MAX_IMAGE_PIXELS:,} pixels)."
+        ) from exc
+    except (UnidentifiedImageError, OSError) as exc:
         raise ValueError("The selected file is not a supported, readable image.") from exc
+    if width * height > MAX_IMAGE_PIXELS:
+        raise ValueError(
+            f"The image is too large to inspect safely (maximum {MAX_IMAGE_PIXELS:,} pixels)."
+        )
     return image_format, width, height
 
 
@@ -327,11 +346,6 @@ def animation_panel(image_bytes: bytes, image_format: str, mode: str) -> None:
     )
 
 
-def safe_download_stem(filename: str) -> str:
-    stem = Path(filename).stem.strip() or "image"
-    return re.sub(r"[^A-Za-z0-9_-]+", "_", stem)[:60] or "image"
-
-
 def render_header() -> None:
     st.markdown(
         """
@@ -369,8 +383,10 @@ def render_algorithm_overview() -> None:
             A 32-amplitude complex statevector represents one coin qubit and four
             position qubits. Hadamard and parameterized RY/RZ gates act on the coin;
             coin-controlled cyclic shifts move the position across 16 states. The
-            final position probabilities from two keyed walks define reversible
-            high- and low-nibble permutations.
+            probabilities from the final two steps of two keyed walks are combined
+            to cover all 16 ring positions; they define reversible high- and
+            low-nibble permutations. Values are quantized before sorting to reduce
+            cross-platform floating-point ordering differences.
 
             **3. Reversible preprocessing - substitution and XOR**  
             The table substitutes each byte, then a keyed XOR stream mixes the result.
@@ -385,7 +401,8 @@ def render_algorithm_overview() -> None:
             use Qiskit or a physical quantum processor. The walk is educational
             preprocessing, not a security primitive. AES-GCM provides authenticated
             encryption and is the security layer. This version writes QIMG format
-            version 3 files; use this same app to decrypt them.
+            version 4 files. Earlier QIMG versions use different preprocessing and
+            are not accepted by this app.
             """
         )
 
@@ -447,7 +464,7 @@ def render_encrypt_tab() -> None:
             "Passphrase",
             type="password",
             key="encrypt_passphrase",
-            help="Use at least 10 characters. Share it separately from the encrypted file.",
+            help="Use at least 12 characters. Share it separately from the encrypted file.",
         )
         confirm = st.text_input("Confirm passphrase", type="password", key="encrypt_confirm")
         st.markdown(
@@ -456,17 +473,17 @@ def render_encrypt_tab() -> None:
         )
         st.write("")
         if st.button("Encrypt image", type="primary", use_container_width=True, key="encrypt_button"):
-            if len(passphrase) < 10:
-                st.error("Use a passphrase with at least 10 characters.")
+            if len(passphrase) < 12:
+                st.error("Use a passphrase with at least 12 characters.")
             elif passphrase != confirm:
                 st.error("The passphrases do not match.")
             else:
                 try:
                     package = encrypt_image(image_bytes, passphrase)
-                    stem = safe_download_stem(uploaded.name)
                     st.session_state["encrypted_package"] = package
-                    st.session_state["encrypted_download_name"] = f"{stem}.qimg"
-                    st.session_state["encrypted_source_name"] = uploaded.name
+                    st.session_state["encrypted_download_name"] = (
+                        f"encrypted_{secrets.token_hex(6)}.qimg"
+                    )
                     st.rerun()
                 except Exception as exc:
                     st.error(f"Encryption could not be completed: {exc}")
@@ -500,8 +517,9 @@ def render_decrypt_tab() -> None:
                 image_format, width, height = inspect_image(image_bytes)
                 st.session_state["decrypted_image"] = image_bytes
                 st.session_state["decrypted_image_format"] = image_format
-                name = safe_download_stem(uploaded.name)
-                st.session_state["decrypted_download_name"] = f"{name}_restored.{image_format.lower()}"
+                st.session_state["decrypted_download_name"] = (
+                    f"restored_{secrets.token_hex(6)}.{image_format.lower()}"
+                )
                 st.rerun()
             except InvalidTag:
                 st.error("The passphrase is incorrect, or the encrypted file has been changed or damaged.")
@@ -548,3 +566,4 @@ st.markdown(
     '<div class="footer-note">Educational prototype | Five-qubit NumPy statevector simulation | No Qiskit or quantum hardware is used | AES-GCM provides authenticated encryption</div>',
     unsafe_allow_html=True,
 )
+
